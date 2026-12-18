@@ -1,29 +1,31 @@
 import 'package:video_player_platform_interface/video_player_platform_interface.dart';
 
-/// Optional buffering policy for sources played through hls.js.
-/// Native browser playback (including Safari HLS) ignores these fields.
-final class VideoPlayerWebHlsOptions extends VideoPlayerWebOptions {
+/// Streaming options applied to Shaka before the first request.
+class VideoPlayerWebStreamingOptions extends VideoPlayerWebOptions {
   /// Durations are media time, independent of playback speed. A complete
-  /// segment may cross a threshold; the byte target is not a total memory cap.
-  const VideoPlayerWebHlsOptions({
+  /// segment may cross a threshold.
+  const VideoPlayerWebStreamingOptions({
     this.maxForwardBufferDuration = const Duration(minutes: 10),
     this.backBufferDuration,
-    this.maxBufferSizeBytes = 60000000,
+    this.previousPlayerId,
+    this.mimeType,
     super.controls,
     super.allowContextMenu,
     super.allowRemotePlayback,
     super.poster,
   });
 
-  /// Maximum loading horizon ahead of the playhead.
+  /// Buffering goal ahead of the playhead.
   final Duration maxForwardBufferDuration;
 
-  /// Played media to retain. Null keeps hls.js's unbounded back buffer.
+  /// Played media to retain. Null preserves the engine default.
   final Duration? backBufferDuration;
 
-  /// Forward byte target. hls.js still tries to keep up to 30 seconds of media
-  /// (or the shorter forward horizon), even if that requires more bytes.
-  final int maxBufferSizeBytes;
+  /// A previously reserved surface to reuse, for example during PiP.
+  final int? previousPlayerId;
+
+  /// Source type when the URL has no extension.
+  final String? mimeType;
 
   /// Reject invalid policies before loading or changing an active source.
   void validate() {
@@ -35,14 +37,10 @@ final class VideoPlayerWebHlsOptions extends VideoPlayerWebOptions {
       throw ArgumentError.value(
           backBufferDuration, 'backBufferDuration', 'Must not be negative');
     }
-    if (maxBufferSizeBytes <= 0) {
-      throw ArgumentError.value(
-          maxBufferSizeBytes, 'maxBufferSizeBytes', 'Must be positive');
-    }
   }
 }
 
-/// Carries web options into creation, before the first HLS fragment is loaded.
+/// Carries web options into creation, before the first streaming fragment is loaded.
 /// Other platform implementations continue to use [VideoCreationOptions].
 final class VideoPlayerWebCreationOptions extends VideoCreationOptions {
   /// Creates a web player with its initial options already available.
@@ -52,6 +50,6 @@ final class VideoPlayerWebCreationOptions extends VideoCreationOptions {
     this.webOptions,
   });
 
-  /// The initial native-control and HLS configuration.
+  /// The initial native-control and streaming configuration.
   final VideoPlayerWebOptions? webOptions;
 }

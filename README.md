@@ -12,28 +12,29 @@ so you do not need to add it to your `pubspec.yaml`.
 However, if you `import` this package to use any of its APIs directly, you
 should add it to your `pubspec.yaml` as usual.
 
-## Configurable HLS buffering in the fork
+## Streaming with Shaka Player
 
-The matching `video_player` fork exports `VideoPlayerWebHlsOptions`. Pass it as
+The matching `video_player` fork exports `VideoPlayerWebStreamingOptions`. Pass it as
 `VideoPlayerOptions.webOptions`, or call `controller.setWebOptions` to update a
 running player without changing its source:
 
 ```dart
-const options = VideoPlayerWebHlsOptions(
+const options = VideoPlayerWebStreamingOptions(
   maxForwardBufferDuration: Duration(seconds: 120),
   backBufferDuration: Duration(seconds: 30),
-  maxBufferSizeBytes: 60000000,
 );
 ```
 
-Creation-time options are applied before the first HLS fragment is requested.
-The forward duration caps loading and distant non-contiguous forward ranges;
-the back duration limits retained played media. Complete segments may cross a
-threshold. The byte value is a forward target, not a total memory cap: hls.js
-still tries to keep 30 seconds (or the shorter forward horizon).
-Null `backBufferDuration` retains the default unbounded back buffer. Omitting
-HLS options keeps all hls.js defaults. Safari's native HLS and progressive
-files use browser policies and ignore these settings.
+The web plugin loads Shaka Player 5.3.7 from the package assets on first use.
+The forward duration sets the buffering goal. The back duration controls retained
+media. Segment boundaries and browser memory limits affect the actual ranges.
+Use `mimeType` for endpoints without a file extension.
+
+The web implementation accepts `ShakaDrmConfiguration` on the options object.
+Each player retains its own session until disposal. To switch items in PiP,
+call `VideoPlayerPlugin.reserveVideo(id)`, await disposal of the old controller
+and pass `previousPlayerId: id` to the next one. Always call
+`VideoPlayerPlugin.releaseVideo(id)` in a finally block.
 
 ## Limitations on the Web platform
 

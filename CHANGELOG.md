@@ -1,3 +1,9 @@
+## 2.4.0+6 - Forked
+
+* Uses bundled Shaka Player 5.3.7 for HLS, DASH and progressive sources. Replaces VideoPlayerWebHlsOptions with VideoPlayerWebStreamingOptions.
+* Adds per-source DRM configuration and rejects a missing or mismatched key system.
+* Preserves the video element during an explicit handoff between controllers in browser PiP.
+
 ## 2.4.0+5 - Forked
 
 * Adds `VideoPlayerWebHlsOptions` for forward and back buffer durations and the
