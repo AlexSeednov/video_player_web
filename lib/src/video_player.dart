@@ -4,7 +4,6 @@
 
 import 'dart:async';
 import 'dart:js_interop';
-import 'dart:math' as math;
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
@@ -12,34 +11,11 @@ import 'package:flutter/services.dart';
 import 'package:video_player_platform_interface/video_player_platform_interface.dart';
 import 'package:web/web.dart' as web;
 
-import '../hls_options.dart';
+import '../streaming_options.dart';
 import 'duration_utils.dart';
-import 'hls.dart';
+import 'shaka.dart';
 import 'pkg_web_tweaks.dart';
 import 'video_views.dart';
-
-// An error code value to error name Map.
-// See: https://developer.mozilla.org/en-US/docs/Web/API/MediaError/code
-const Map<int, String> _kErrorValueToErrorName = <int, String>{
-  1: 'MEDIA_ERR_ABORTED',
-  2: 'MEDIA_ERR_NETWORK',
-  3: 'MEDIA_ERR_DECODE',
-  4: 'MEDIA_ERR_SRC_NOT_SUPPORTED',
-};
-
-// An error code value to description Map.
-// See: https://developer.mozilla.org/en-US/docs/Web/API/MediaError/code
-const Map<int, String> _kErrorValueToErrorDescription = <int, String>{
-  1: 'The user canceled the fetching of the video.',
-  2: 'A network error occurred while fetching the video, despite having previously been available.',
-  3: 'An error occurred while trying to decode the video, despite having previously been determined to be usable.',
-  4: 'The video has been found to be unsuitable (missing or in a format not supported by your browser).',
-};
-
-// The default error message, when the error is an empty string
-// See: https://developer.mozilla.org/en-US/docs/Web/API/MediaError/message
-const String _kDefaultErrorMessage =
-    'No further diagnostic information can be determined or provided.';
 
 /// Wraps a [web.HTMLVideoElement] so its API complies with what is expected by the plugin.
 class VideoPlayer {
@@ -47,24 +23,21 @@ class VideoPlayer {
   VideoPlayer({
     required web.HTMLVideoElement videoElement,
     VideoPlayerWebOptions? options,
-    @visibleForTesting Future<bool> Function()? hlsLoader,
+    VideoViews? views,
     @visibleForTesting StreamController<VideoEvent>? eventController,
   })  : _videoElement = videoElement,
         _eventController = eventController ?? StreamController<VideoEvent>(),
         _options = options ?? const VideoPlayerWebOptions(),
-        _loadHls = hlsLoader ?? loadHlsLibrary {
-    if (_options case final VideoPlayerWebHlsOptions options)
+        views = views ?? VideoViews(videoElement) {
+    if (_options case final VideoPlayerWebStreamingOptions options)
       options.validate();
   }
 
   /// Owned DOM subscriptions must end before disposing the media element.
   final List<StreamSubscription<web.Event>> _subscriptions = [];
 
-  /// Keep creation-time options until the lazily loaded hls.js is ready.
+  /// Options may change while Shaka is loading.
   VideoPlayerWebOptions _options;
-
-  /// The loader is injectable so browser tests need no network requests.
-  final Future<bool> Function() _loadHls;
 
   /// Avoid duplicate buffer events from DOM events, HLS and position polling.
   List<DurationRange>? _lastBufferedRanges;
@@ -77,11 +50,20 @@ class VideoPlayer {
   bool _isBuffering = false;
   bool _isDisposed = false;
 
-  /// Feeds an HLS source outside Apple's WebKit, see [_attachHls].
-  Hls? _hls;
+  ///
+  ShakaPlayer? _shaka;
 
-  /// Whether a fatal media error was already handed to hls.js to recover from.
-  bool _isMediaErrorRecoveryUsed = false;
+  ///
+  bool _ready = true;
+
+  ///
+  bool _failed = false;
+
+  /// The original DRM binding is scoped to this player.
+  JSObject? _session;
+
+  /// No access to stale sessions after a critical error.
+  JSObject? get drmSession => _failed || _isDisposed ? null : _session;
 
   /// Returns the [Stream] of [VideoEvent]s from the inner [web.HTMLVideoElement].
   Stream<VideoEvent> get events => _eventController.stream;
@@ -91,7 +73,7 @@ class VideoPlayer {
   web.HTMLVideoElement get videoElement => _videoElement;
 
   /// The platform views that show [videoElement].
-  late final VideoViews views = VideoViews(_videoElement);
+  final VideoViews views;
 
   /// Initializes the wrapped [web.HTMLVideoElement].
   ///
@@ -114,7 +96,9 @@ class VideoPlayer {
       ..controls = false
       ..playsInline = true;
 
+    _ready = src == null;
     _listen(_videoElement.onCanPlay, (event) {
+      if (!_ready || _failed) return;
       _onVideoElementInitialization(event);
       setBuffering(false);
       _sendBufferingRangesUpdate();
@@ -139,12 +123,7 @@ class VideoPlayer {
       // The Event itself (_) doesn't contain info about the actual error.
       // We need to look at the HTMLMediaElement.error.
       // See: https://developer.mozilla.org/en-US/docs/Web/API/HTMLMediaElement/error
-      final web.MediaError error = _videoElement.error!;
-      _eventController.addError(PlatformException(
-        code: _kErrorValueToErrorName[error.code]!,
-        message: error.message != '' ? error.message : _kDefaultErrorMessage,
-        details: _kErrorValueToErrorDescription[error.code],
-      ));
+      if (_videoElement.error != null) _reportError();
     });
 
     _listen(_videoElement.onPlay, (_) {
@@ -166,8 +145,7 @@ class VideoPlayer {
       _eventController.add(VideoEvent(eventType: VideoEventType.completed));
     });
 
-    // Downloading and eviction continue while paused. MSE changes also arrive
-    // through hls.js below, where a native progress event is not guaranteed.
+    // Report loading and eviction even while paused.
     _listen(
         const web.EventStreamProvider<web.Event>('progress')
             .forTarget(_videoElement),
@@ -180,112 +158,70 @@ class VideoPlayer {
     });
     _applyOptions();
 
-    // An HLS source outside Apple's WebKit is loaded by hls.js, which sets
-    // `src` and starts loading itself.
-    if (src != null && needsHlsLibrary(_videoElement, src)) {
-      unawaited(_attachHls(src));
-      return;
-    }
-
-    // The `src` of the _videoElement is the last property that is set, so all
-    // the listeners for the events that the plugin cares about are attached.
-    if (src != null) {
-      _videoElement.src = src;
-    }
-
-    // Explicitly triggers media loading in preparation for playback. Needed on
-    // iOS to ensure the first frame becomes visible before playback begins.
-    _videoElement.load();
+    if (src != null) unawaited(_open(src));
   }
 
-  /// Plays the HLS [src] through hls.js. The element's own events keep driving
-  /// the plugin, so nothing else differs from a natively played source.
-  Future<void> _attachHls(String src) async {
-    if (!await _loadHls()) {
-      // No hls.js or no Media Source Extensions: a browser that claims native
-      // HLS still gets its chance.
-      if (canPlayHlsNatively(_videoElement)) {
-        if (!_isDisposed) {
-          _videoElement
-            ..src = src
-            ..load();
-        }
+  /// Do not expose canplay until the requested key system is verified.
+  Future<void> _open(String src) async {
+    try {
+      await ensureShaka();
+      if (_isDisposed) return;
+      final player = _shaka = ShakaPlayer();
+      player.addEventListener(
+          'error',
+          ((ShakaErrorEvent event) {
+            if (event.detail?.severity == 2) _reportError();
+          }).toJS);
+      player.addEventListener('segmentappended',
+          ((web.Event _) => _sendBufferingRangesUpdate()).toJS);
+      await player.attach(_videoElement).toDart;
+      if (_isDisposed) return;
+      final options = _options;
+      String? mime;
+      if (options is VideoPlayerWebStreamingOptions) {
+        player.applyBufferPolicy(options);
+        mime = options.mimeType;
+      }
+      player.configure('streaming.preferNativeHls', false.toJS);
+      player.configure('streaming.fallbackToNativeHlsOnMseError', false.toJS);
+      final drm = options is ShakaDrmConfiguration
+          ? options as ShakaDrmConfiguration
+          : null;
+      _session = drm?.configureDrm(player);
+      await player.load(src, null, mime).toDart;
+      if (_isDisposed || _failed) return;
+      if (drm != null && player.keySystem() != drm.keySystem) {
+        _reportError();
         return;
       }
-
-      _eventController.addError(PlatformException(
-        code: _kErrorValueToErrorName[4]!,
-        message: 'HLS is not supported by this browser.',
-        details: _kErrorValueToErrorDescription[4],
-      ));
-      return;
+      _ready = true;
+      if (_videoElement.readyState >= web.HTMLMediaElement.HAVE_FUTURE_DATA) {
+        _onVideoElementInitialization(null);
+        setBuffering(false);
+        _sendBufferingRangesUpdate();
+      }
+    } catch (_) {
+      _reportError();
     }
-
-    // Disposed while the script was loading.
-    if (_isDisposed) {
-      return;
-    }
-
-    final HlsConfig? configuration = _hlsConfiguration;
-    _hls = (configuration == null ? Hls() : Hls(configuration))
-      ..on(hlsErrorEvent, _onHlsError.toJS)
-      ..on('hlsBufferAppended', _onHlsBufferChanged.toJS)
-      ..on('hlsBufferFlushed', _onHlsBufferChanged.toJS)
-      ..attachMedia(_videoElement)
-      ..loadSource(src);
   }
 
-  /// Null preserves the defaults when the consumer has not opted in.
-  HlsConfig? get _hlsConfiguration {
-    final options = _options;
-    if (options is! VideoPlayerWebHlsOptions) return null;
-    final double forward = options.maxForwardBufferDuration.inMicroseconds /
-        Duration.microsecondsPerSecond;
-    return HlsConfig(
-      maxBufferLength: math.min(Hls.defaultConfig.maxBufferLength, forward),
-      maxMaxBufferLength: forward,
-      backBufferLength: options.backBufferDuration == null
-          ? double.infinity
-          : options.backBufferDuration!.inMicroseconds /
-              Duration.microsecondsPerSecond,
-      frontBufferFlushThreshold: forward,
-      maxBufferSize: options.maxBufferSizeBytes,
-    );
+  /// A platform error may contain signed URLs. Expose no raw diagnostics.
+  void _reportError() {
+    if (_isDisposed || _failed) return;
+    _failed = true;
+    _videoElement.pause();
+    setBuffering(false);
+    _eventController.addError(PlatformException(
+      code: 'VideoError',
+      message: 'Shaka playback failed',
+    ));
   }
-
-  /// Both appended and removed ranges must reach the seek bar while paused.
-  void _onHlsBufferChanged(JSString _, JSAny? data) =>
-      _sendBufferingRangesUpdate();
 
   /// Ignore queued DOM events after the player has been disposed.
   void _listen(Stream<web.Event> stream, void Function(web.Event) listener) {
     _subscriptions.add(stream.listen((event) {
       if (!_isDisposed) listener(event);
     }));
-  }
-
-  /// Non-fatal errors hls.js recovers from by itself. A fatal media error gets
-  /// one recovery attempt, as hls.js recommends; anything else reaches the
-  /// plugin as the element error it would have been natively.
-  void _onHlsError(JSString _, HlsErrorData data) {
-    if (_isDisposed) return;
-    if (!data.fatal) {
-      return;
-    }
-
-    if (data.type == hlsMediaErrorType && !_isMediaErrorRecoveryUsed) {
-      _isMediaErrorRecoveryUsed = true;
-      _hls?.recoverMediaError();
-      return;
-    }
-
-    final int code = data.type == hlsNetworkErrorType ? 2 : 3;
-    setBuffering(false);
-    _eventController.addError(PlatformException(
-      code: _kErrorValueToErrorName[code]!,
-      message: 'hls.js: ${data.details}',
-      details: _kErrorValueToErrorDescription[code],
-    ));
   }
 
   /// Attempts to play the video.
@@ -393,18 +329,11 @@ class VideoPlayer {
   /// Sets options
   Future<void> setOptions(VideoPlayerWebOptions options) async {
     if (_isDisposed) return;
-    if (options is VideoPlayerWebHlsOptions) options.validate();
+    if (options is VideoPlayerWebStreamingOptions) options.validate();
     _options = options;
     _applyOptions();
-    final hls = _hls;
-    if (hls != null) {
-      final HlsConfig config = _hlsConfiguration ?? Hls.defaultConfig;
-      hls.config
-        ..maxBufferLength = config.maxBufferLength
-        ..maxMaxBufferLength = config.maxMaxBufferLength
-        ..backBufferLength = config.backBufferLength
-        ..frontBufferFlushThreshold = config.frontBufferFlushThreshold
-        ..maxBufferSize = config.maxBufferSize;
+    if (options is VideoPlayerWebStreamingOptions) {
+      _shaka?.applyBufferPolicy(options);
     }
   }
 
@@ -453,22 +382,29 @@ class VideoPlayer {
   }
 
   /// Disposes of the current [web.HTMLVideoElement].
-  void dispose() {
+  Future<void> dispose({bool retainViews = false}) async {
+    if (_isDisposed) return;
     _isDisposed = true;
     for (final subscription in _subscriptions) {
       unawaited(subscription.cancel());
     }
     _subscriptions.clear();
-    _hls?.destroy();
-    _hls = null;
+    final player = _shaka;
+    _shaka = null;
+    _session = null;
+    try {
+      if (player != null) await player.destroy().toDart;
+    } finally {
+      unawaited(_eventController.close());
 
-    _videoElement.removeAttribute('src');
-    if (_onContextMenu != null) {
-      _videoElement.removeEventListener('contextmenu', _onContextMenu);
-      _onContextMenu = null;
+      _videoElement.removeAttribute('src');
+      if (_onContextMenu != null) {
+        _videoElement.removeEventListener('contextmenu', _onContextMenu);
+        _onContextMenu = null;
+      }
+      _videoElement.load();
+      if (!retainViews) views.disposeAll();
     }
-    _videoElement.load();
-    views.disposeAll();
   }
 
   // Handler to mark (and broadcast) when this player [_isInitialized].

@@ -3,6 +3,7 @@
 // found in the LICENSE file.
 
 import 'dart:async';
+import 'dart:js_interop';
 import 'dart:ui_web' as ui_web;
 
 import 'package:flutter/material.dart';
@@ -10,9 +11,12 @@ import 'package:flutter_web_plugins/flutter_web_plugins.dart';
 import 'package:video_player_platform_interface/video_player_platform_interface.dart';
 import 'package:web/web.dart' as web;
 
-import 'hls_options.dart';
 import 'src/video_player.dart';
 import 'src/video_view.dart';
+import 'src/video_views.dart';
+import 'streaming_options.dart';
+
+export 'src/shaka.dart' show ShakaDrmConfiguration;
 
 /// The web implementation of [VideoPlayerPlatform].
 ///
@@ -40,25 +44,61 @@ class VideoPlayerPlugin extends VideoPlayerPlatform {
   // Map of playerId -> VideoPlayer instances.
   final Map<int, VideoPlayer> _videoPlayers = <int, VideoPlayer>{};
 
-  int _playerCounter = 1;
+  static int _playerCounter = 1;
+
+  ///
+  final _surfaces = <int, _Surface>{};
+
+  ///
+  final _reserved = <int, _Surface>{};
+
+  ///
+  static VideoPlayerPlugin? get _active {
+    final platform = VideoPlayerPlatform.instance;
+    return platform is VideoPlayerPlugin ? platform : null;
+  }
+
+  /// Only the next controller explicitly referring to this id may claim it.
+  static void reserveVideo(int id) {
+    final plugin = _active;
+    final surface = plugin?._surfaces[id];
+    if (surface != null) plugin!._reserved[id] = surface;
+  }
+
+  /// Safe after successful transfer and on cancellation.
+  static void releaseVideo(int id) {
+    final plugin = _active;
+    final surface = plugin?._reserved.remove(id);
+    if (surface != null && !plugin!._surfaces.containsKey(id)) {
+      surface.views.disposeAll();
+    }
+  }
+
+  ///
+  static JSObject? drmSessionOf(int id) =>
+      _active?._videoPlayers[id]?.drmSession;
 
   @override
   Future<void> init() async {
-    return _disposeAllPlayers();
+    for (final id in _videoPlayers.keys.toList()) {
+      await dispose(id);
+    }
+    for (final surface in _reserved.values) {
+      surface.views.disposeAll();
+    }
+    _reserved.clear();
   }
 
   @override
   Future<void> dispose(int playerId) async {
-    _player(playerId).dispose();
-    _videoPlayers.remove(playerId);
-    return;
-  }
-
-  void _disposeAllPlayers() {
-    for (final VideoPlayer videoPlayer in _videoPlayers.values) {
-      videoPlayer.dispose();
+    final player = _videoPlayers.remove(playerId);
+    if (player == null) return;
+    try {
+      await player.dispose(retainViews: true);
+    } finally {
+      final surface = _surfaces.remove(playerId);
+      if (!_reserved.containsKey(playerId)) surface?.views.disposeAll();
     }
-    _videoPlayers.clear();
   }
 
   @override
@@ -100,25 +140,23 @@ class VideoPlayerPlugin extends VideoPlayerPlatform {
             'web implementation of video_player cannot play content uri'));
     }
 
-    final web.HTMLVideoElement videoElement = web.HTMLVideoElement()
-      ..id = 'videoElement-$playerId'
-      ..style.border = 'none'
-      ..style.height = '100%'
-      ..style.width = '100%';
-
-    final VideoPlayer player = VideoPlayer(
-      videoElement: videoElement,
-      options:
-          options is VideoPlayerWebCreationOptions ? options.webOptions : null,
-    )..initialize(
-        src: uri,
-      );
-
-    // TODO(hterkelsen): Use initialization parameters once they are available
-    ui_web.platformViewRegistry
-        .registerViewFactory('videoPlayer-$playerId', player.views.create);
-
-    _videoPlayers[playerId] = player;
+    final config =
+        options is VideoPlayerWebCreationOptions ? options.webOptions : null;
+    int? previous;
+    if (config is VideoPlayerWebStreamingOptions) {
+      config.validate();
+      previous = config.previousPlayerId;
+    }
+    final surface = (!_surfaces.containsKey(previous)
+            ? _reserved.remove(previous)
+            : null) ??
+        _Surface(playerId);
+    _surfaces[playerId] = surface;
+    _videoPlayers[playerId] = VideoPlayer(
+      videoElement: surface.video,
+      views: surface.views,
+      options: config,
+    )..initialize(src: uri);
 
     return playerId;
   }
@@ -178,14 +216,45 @@ class VideoPlayerPlugin extends VideoPlayerPlatform {
   /// see `VideoViews`.
   @override
   Widget buildView(int playerId) {
+    final surface = _surfaces[playerId];
+    if (surface == null) return const SizedBox.shrink();
     return VideoView(
-      key: ValueKey<int>(playerId),
-      viewType: 'videoPlayer-$playerId',
-      views: _videoPlayers[playerId]?.views,
+      key: ObjectKey(surface),
+      viewType: surface.type,
+      views: surface.views,
     );
   }
 
   /// Sets the audio mode to mix with other sources (ignored).
   @override
   Future<void> setMixWithOthers(bool mixWithOthers) => Future<void>.value();
+}
+
+/// The registry keeps factories for the tab lifetime, so retain views weakly.
+final class _Surface {
+  ///
+  _Surface(int id) : type = 'videoPlayer-$id' {
+    video.id = 'videoElement-$id';
+    _register(type, WeakReference(views));
+  }
+
+  ///
+  final String type;
+
+  ///
+  final video = web.HTMLVideoElement()
+    ..style.border = 'none'
+    ..style.height = '100%'
+    ..style.width = '100%';
+
+  ///
+  late final views = VideoViews(video);
+
+  ///
+  static void _register(String type, WeakReference<VideoViews> reference) {
+    ui_web.platformViewRegistry.registerViewFactory(
+      type,
+      (int id) => reference.target?.create(id) ?? web.HTMLDivElement(),
+    );
+  }
 }
